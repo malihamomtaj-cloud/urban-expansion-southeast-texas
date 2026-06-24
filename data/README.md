@@ -2,7 +2,7 @@
 
 This folder contains the input files used to create the Google Earth Engine assets required by the analysis scripts.
 
-#### mukey\_musym\_soil\_order.zip
+#### gSSURGO\_Map\_unit\_polygon.zip
 
 This ZIP archive contains the gSSURGO map-unit polygon shapefile used in the analysis.
 
