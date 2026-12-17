@@ -9,8 +9,7 @@
 // The transition-year slider runs from 1986 to 2024 (1986 represents the 1985–1986 transition).
 
 // Input data
-var pedonAsset =
-  'projects/your-project/assets/NCSS_pedon_with_sampling_year_pb';
+
 
 var lcmsCollection =
   'USFS/GTAC/LCMS/v2024-10'; 
@@ -40,7 +39,7 @@ var countyNames = [
 ];
 
 // 2. Input data
-//NCSS pedon CSV
+//NCSS soil sampling points 
 var pedons = ee.FeatureCollection(
   'projects/ee-malihamomtaj/assets/NCSS_pedon_with_sampling_year_pb'
 );
@@ -167,6 +166,42 @@ function getLandUseImage(year) {
 }
 
 
+var nativeProjection = getLandUseImage(1985).projection();
+var nativePixelCoordinates = ee.Image.pixelCoordinates(nativeProjection)
+  .rename(['pixel_x', 'pixel_y']);
+
+var analysisPedons = pedons
+  .filterBounds(studyArea)
+  .filter(ee.Filter.notNull(['upedonid', 'Yearlabel']))
+  .map(function(pedon) {
+    var xy = pedon.geometry().transform('EPSG:4326', 1).coordinates();
+    var rawYear = pedon.get('Yearlabel');
+    var samplingYear = ee.Number(ee.Algorithms.If(
+      ee.Algorithms.IsEqual(ee.Algorithms.ObjectType(rawYear), 'String'),
+      ee.Number.parse(ee.String(rawYear)), rawYear
+    )).toInt();
+    return pedon.set({
+      recordKey: pedon.id(),
+      samplingYear: samplingYear,
+      pedonLongitude: xy.get(0),
+      pedonLatitude: xy.get(1)
+    });
+  });
+
+analysisPedons = nativePixelCoordinates.sampleRegions({
+  collection: analysisPedons,
+  projection: nativeProjection,
+  geometries: true,
+  tileScale: 4
+}).map(function(pedon) {
+  return pedon.set({
+    directPixelX: pedon.get('pixel_x'),
+    directPixelY: pedon.get('pixel_y')
+  }).setGeometry(ee.Geometry.Point([
+    pedon.get('pedonLongitude'), pedon.get('pedonLatitude')
+  ]));
+});
+
 // 6. Create a transition image for one year pair
 
 function createTransitionImage(transitionYear) {
@@ -178,7 +213,7 @@ function createTransitionImage(transitionYear) {
   var previousLandUse = getLandUseImage(previousYear);
   var currentLandUse = getLandUseImage(transitionYear);
 
-  return ee.Image(0)
+  return currentLandUse.multiply(0).toByte()
 
     .where(
       previousLandUse.eq(1).and(currentLandUse.eq(2)),
@@ -200,6 +235,8 @@ function createTransitionImage(transitionYear) {
       4
     )
 
+    .updateMask(previousLandUse.mask())
+    .updateMask(currentLandUse.mask())
     .rename('transition')
     .clip(studyArea);
 }
@@ -280,7 +317,8 @@ function findChangedPedons(transitionImage, transitionYear) {
 
   return transitionImage
     .sampleRegions({
-      collection: pedons,
+      collection: analysisPedons.filter(ee.Filter.lt('samplingYear', transitionYear)),
+      projection: nativeProjection,
       scale: analysisScale,
       geometries: true,
       tileScale: 4
@@ -299,7 +337,8 @@ function findAdjacentTransitions(transitionImage, transitionYear) {
 
   var emptyCollection = ee.FeatureCollection([]);
 
-  var adjacentPixels = pedons.iterate(
+  var adjacentPixels = analysisPedons
+    .filter(ee.Filter.lt('samplingYear', transitionYear)).iterate(
     function(pedon, accumulatedResults) {
 
       pedon = ee.Feature(pedon);
@@ -313,17 +352,28 @@ function findAdjacentTransitions(transitionImage, transitionYear) {
         .buffer(neighborDistance);
 
       var sampledPixels = transitionImage
+        .addBands(nativePixelCoordinates)
         .sample({
           region: searchArea,
+          projection: nativeProjection,
           scale: analysisScale,
           geometries: true,
           tileScale: 4
         })
         .filter(ee.Filter.gt('transition', 0))
+        .filter(ee.Filter.or(
+          ee.Filter.neq('pixel_x', pedon.get('directPixelX')),
+          ee.Filter.neq('pixel_y', pedon.get('directPixelY'))
+        ))
         .map(function(pixel) {
           return pixel.set({
             upedonid: pedon.get('upedonid'),
             Yearlabel: pedon.get('Yearlabel'),
+            samplingYear: pedon.get('samplingYear'),
+            recordKey: pedon.get('recordKey'),
+            pedonLongitude: pedon.get('pedonLongitude'),
+            pedonLatitude: pedon.get('pedonLatitude'),
+            distanceFromPedon_m: pixel.geometry().distance(pedon.geometry(), 1),
             transitionYear: transitionYear
           });
         });
@@ -335,6 +385,7 @@ function findAdjacentTransitions(transitionImage, transitionYear) {
   );
 
   return ee.FeatureCollection(adjacentPixels)
+    .filter(ee.Filter.lte('distanceFromPedon_m', neighborDistance))
     .map(addSoilAttributes);
 }
 
@@ -702,3 +753,164 @@ addLegend();
 // 16. Display the first year pair
 displayTransitionYear(firstTransitionYear);
 
+
+// 17. Export post-sampling transitions, 1985–2024
+
+var transitionStack = createTransitionImage(firstTransitionYear)
+  .unmask(0).rename('T' + firstTransitionYear);
+
+for (var year = firstTransitionYear + 1; year <= lastTransitionYear; year++) {
+  transitionStack = transitionStack.addBands(
+    createTransitionImage(year).unmask(0).rename('T' + year)
+  );
+}
+
+transitionStack = transitionStack.addBands(nativePixelCoordinates);
+
+var exportProperties = [
+  'recordKey', 'upedonid', 'Yearlabel', 'samplingYear',
+  'pedonLongitude', 'pedonLatitude', 'directPixelX', 'directPixelY'
+];
+
+var directSamples = transitionStack.sampleRegions({
+  collection: analysisPedons,
+  properties: exportProperties,
+  projection: nativeProjection,
+  geometries: true,
+  tileScale: 4
+});
+
+var pedonBuffers = analysisPedons.map(function(pedon) {
+  return ee.Feature(
+    pedon.geometry().buffer(neighborDistance),
+    pedon.toDictionary(exportProperties)
+  );
+});
+
+var adjacentSamples = transitionStack.sampleRegions({
+  collection: pedonBuffers,
+  properties: exportProperties,
+  projection: nativeProjection,
+  geometries: true,
+  tileScale: 4
+}).map(function(pixel) {
+  var pedonPoint = ee.Geometry.Point([
+    pixel.get('pedonLongitude'), pixel.get('pedonLatitude')
+  ]);
+  var isDirectPixel = ee.Number(pixel.get('pixel_x'))
+    .eq(ee.Number(pixel.get('directPixelX')))
+    .and(ee.Number(pixel.get('pixel_y'))
+      .eq(ee.Number(pixel.get('directPixelY'))));
+  return pixel.set({
+    isDirectPixel: isDirectPixel,
+    distanceFromPedon_m: pixel.geometry().distance(pedonPoint, 1)
+  });
+})
+  .filter(ee.Filter.eq('isDirectPixel', 0))
+  .filter(ee.Filter.lte('distanceFromPedon_m', neighborDistance));
+
+function collectTransitionEvents(samples) {
+  var years = ee.List.sequence(firstTransitionYear, lastTransitionYear);
+  return ee.FeatureCollection(years.map(function(year) {
+    year = ee.Number(year).toInt();
+    var band = ee.String('T').cat(year.format('%d'));
+    return samples
+      .filter(ee.Filter.lt('samplingYear', year))
+      .filter(ee.Filter.gt(band, 0))
+      .map(function(feature) {
+        return feature.set({
+          transitionYear: year,
+          transition: feature.get(band)
+        });
+      });
+  })).flatten();
+}
+
+var directEvents = collectTransitionEvents(directSamples);
+var adjacentEvents = collectTransitionEvents(adjacentSamples);
+
+var directKeys = directEvents.aggregate_array('recordKey').distinct();
+var adjacentKeys = adjacentEvents.aggregate_array('recordKey').distinct();
+
+var shortTransitionLabels = ee.Dictionary({
+  '1': 'A to D',
+  '2': 'F to D',
+  '3': 'R/P to D',
+  '4': 'O to D'
+});
+
+function appendixRow(feature) {
+  feature = ee.Feature(feature);
+  var pedonPoint = ee.Geometry.Point([
+    feature.get('pedonLongitude'), feature.get('pedonLatitude')
+  ]);
+  var pixelPoint = feature.geometry();
+  var pixelXY = pixelPoint.transform('EPSG:4326', 1).coordinates();
+  var county = counties.filterBounds(pedonPoint);
+  var year = ee.Number(feature.get('transitionYear'));
+  var code = ee.Number(feature.get('transition')).toInt();
+  var key = feature.get('recordKey');
+  var both = ee.Algorithms.If(directKeys.contains(key),
+    adjacentKeys.contains(key), false);
+
+  return addSoilAttributes(ee.Feature(pixelPoint, {
+    Upedonid: feature.get('upedonid'),
+    'Sampling Year': feature.get('samplingYear'),
+    'Land Use change year': year,
+    'Land Use change type': shortTransitionLabels.get(code.format('%d')),
+    Longitude: pixelXY.get(0),
+    Latitude: pixelXY.get(1),
+    County: county.aggregate_first('ADM2_NAME'),
+    Priority: ee.Algorithms.If(both, '*', ''),
+    pedonLongitude: feature.get('pedonLongitude'),
+    pedonLatitude: feature.get('pedonLatitude'),
+    pixelLongitude: pixelXY.get(0),
+    pixelLatitude: pixelXY.get(1),
+    sortKey: year.format('%04d').cat('_')
+      .cat(ee.String(feature.get('upedonid')))
+  }));
+}
+
+function numberRows(collection) {
+  collection = collection.sort('sortKey');
+  var n = collection.size();
+  var rows = collection.toList(n);
+  return ee.FeatureCollection(
+    ee.List.sequence(1, n.max(1)).slice(0, n).map(function(i) {
+      i = ee.Number(i);
+      return ee.Feature(rows.get(i.subtract(1))).set('Sampling Point #', i);
+    })
+  );
+}
+
+var directTable = numberRows(directEvents.map(function(feature) {
+  return appendixRow(feature);
+}));
+
+var adjacentTable = numberRows(adjacentEvents.map(function(feature) {
+  return appendixRow(feature);
+}));
+
+var appendixColumns = [
+  'Sampling Point #', 'Upedonid', 'Sampling Year',
+  'Land Use change year', 'Land Use change type',
+  'Longitude', 'Latitude', 'MUSYM', 'MUKEY', 'MUNAME',
+  'TAXORDER', 'County', 'Priority', 'AREASYMBOL',
+  'pedonLongitude', 'pedonLatitude', 'pixelLongitude', 'pixelLatitude'
+];
+
+Export.table.toDrive({
+  collection: directTable,
+  description: 'NCSS_sampling_points_change_Direct_1985_2024',
+  folder: 'NCSS_sampling_points_change_after_sampling',
+  fileFormat: 'CSV',
+  selectors: appendixColumns
+});
+
+Export.table.toDrive({
+  collection: adjacentTable,
+  description: 'NCSS_sampling_points_change_Adjacent_1985_2024',
+  folder: 'NCSS_sampling_points_change_after_sampling',
+  fileFormat: 'CSV',
+  selectors: appendixColumns
+});
